@@ -10,9 +10,11 @@ use rustc_ast::Mutability;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def::Namespace::{MacroNS, TypeNS, ValueNS};
 use rustc_hir::def::{DefKind, Namespace, Res};
-use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
+use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId};
 use rustc_hir::{ItemKind, Node, UseKind, UseTree};
 use rustc_lint::LateContext;
+use rustc_metadata::creader::CStore;
+use rustc_middle::middle::resolve::ModChild;
 use rustc_middle::ty::fast_reject::SimplifiedType;
 use rustc_middle::ty::layout::HasTyCtxt;
 use rustc_middle::ty::{FloatTy, IntTy, Ty, TyCtxt, UintTy};
@@ -138,10 +140,11 @@ path_macros! {
 pub static FUTURES_IO_ASYNCREADEXT: PathLookup = type_path!(futures_util::AsyncReadExt);
 pub static FUTURES_IO_ASYNCWRITEEXT: PathLookup = type_path!(futures_util::AsyncWriteExt);
 pub static ITERTOOLS_NEXT_TUPLE: PathLookup = value_path!(itertools::Itertools::next_tuple);
+// Use the public re-exports because `tcx.module_children` can omit private modules.
 pub static PARKING_LOT_GUARDS: [PathLookup; 3] = [
-    type_path!(lock_api::mutex::MutexGuard),
-    type_path!(lock_api::rwlock::RwLockReadGuard),
-    type_path!(lock_api::rwlock::RwLockWriteGuard),
+    type_path!(lock_api::MutexGuard),
+    type_path!(lock_api::RwLockReadGuard),
+    type_path!(lock_api::RwLockWriteGuard),
 ];
 pub static REGEX_BUILDER_NEW: PathLookup = value_path!(regex::RegexBuilder::new);
 pub static REGEX_BYTES_BUILDER_NEW: PathLookup = value_path!(regex::bytes::RegexBuilder::new);
@@ -162,12 +165,12 @@ pub static ONCE_CELL_SYNC_LAZY_NEW: PathLookup = value_path!(once_cell::sync::La
 
 // Paths for internal lints go in `clippy_lints_internal/src/internal_paths.rs`
 
-/// Equivalent to a [`lookup_path`] after splitting the input string on `::`
+/// Resolve a path string, including private declarations and imports named in lint settings.
 ///
 /// This function is expensive and should be used sparingly.
 pub fn lookup_path_str(tcx: TyCtxt<'_>, ns: PathNS, path: &str) -> Vec<DefId> {
     let path: Vec<Symbol> = path.split("::").map(Symbol::intern).collect();
-    lookup_path(tcx, ns, &path)
+    lookup_path_impl(tcx, ns, &path, Search::Declarations, |item| item.id)
 }
 
 /// Resolves a def path like `std::vec::Vec`.
@@ -182,6 +185,90 @@ pub fn lookup_path_str(tcx: TyCtxt<'_>, ns: PathNS, path: &str) -> Vec<DefId> {
 /// [2]: https://doc.rust-lang.org/std/boxed/struct.Box.html#method.downcast-1
 /// [3]: https://doc.rust-lang.org/std/boxed/struct.Box.html#method.downcast-2
 pub fn lookup_path(tcx: TyCtxt<'_>, ns: PathNS, path: &[Symbol]) -> Vec<DefId> {
+    lookup_path_impl(tcx, ns, path, Search::Public, |item| item.id)
+}
+
+/// Look up a child of a resolved type without retracing its possibly private module path.
+/// Multiple inherent impls can provide the same name, in which case the result is ambiguous.
+pub(crate) fn lookup_unique_child(tcx: TyCtxt<'_>, base: DefId, ns: PathNS, name: Symbol) -> Option<DefId> {
+    let mut found = None;
+    let mut ambiguous = false;
+    lookup_with_base(tcx, base, ns, &[name], Search::Public, |item| {
+        ambiguous |= found.replace(item.id).is_some();
+    });
+    found.filter(|_| !ambiguous)
+}
+
+/// A definition named in a lint setting.
+///
+/// An omitted declaration and its children can change without changing the public hash.
+/// For those lookups, read from the current metadata instead of caching query results
+/// against that hash. The metadata file is also an input in Cargo's dep-info.
+#[derive(Clone, Copy)]
+pub struct ConfiguredItem {
+    /// The definition to match at uses of the configured name.
+    pub id: DefId,
+    private: bool,
+}
+
+impl ConfiguredItem {
+    /// Read an omitted definition from this session's metadata.
+    pub fn kind(self, tcx: TyCtxt<'_>) -> DefKind {
+        if self.private {
+            CStore::from_tcx(tcx).def_kind_untracked(self.id)
+        } else {
+            tcx.def_kind(self.id)
+        }
+    }
+
+    /// Expand a configured type alias with its generic parameters intact. A private alias
+    /// can change its target even when incremental queries for the dependency are green.
+    pub fn alias_ty(self, tcx: TyCtxt<'_>) -> Option<Ty<'_>> {
+        if self.kind(tcx) != DefKind::TyAlias {
+            return None;
+        }
+        let ty = if self.private {
+            (tcx.query_system.extern_providers.type_of)(tcx, self.id)
+        } else {
+            tcx.type_of(self.id)
+        };
+        Some(ty.instantiate_identity().skip_norm_wip())
+    }
+
+    /// Describe a mismatched setting without caching queries about private declarations.
+    pub fn article_and_description(self, tcx: TyCtxt<'_>) -> (&'static str, &'static str) {
+        if !self.private {
+            return tcx.article_and_description(self.id);
+        }
+        let kind = self.kind(tcx);
+        if kind == DefKind::AssocFn && (tcx.query_system.extern_providers.associated_item)(tcx, self.id).is_method() {
+            ("a", "method")
+        } else {
+            (kind.article(), kind.descr(self.id))
+        }
+    }
+}
+
+/// Resolve a lint setting that can name private items and imports.
+pub fn lookup_configured_path(tcx: TyCtxt<'_>, ns: PathNS, path: &[Symbol]) -> Vec<ConfiguredItem> {
+    lookup_path_impl(tcx, ns, path, Search::Declarations, |item| item)
+}
+
+/// How far to look beyond the compiler's regular module children.
+#[derive(Clone, Copy, PartialEq)]
+enum Search {
+    Public,
+    Declarations,
+}
+
+/// Resolve each crate version separately, including versions with different public exports.
+fn lookup_path_impl<T>(
+    tcx: TyCtxt<'_>,
+    ns: PathNS,
+    path: &[Symbol],
+    search: Search,
+    select: impl Fn(ConfiguredItem) -> T,
+) -> Vec<T> {
     let (root, rest) = match *path {
         [] | [_] => return Vec::new(),
         [root, ref rest @ ..] => (root, rest),
@@ -189,7 +276,7 @@ pub fn lookup_path(tcx: TyCtxt<'_>, ns: PathNS, path: &[Symbol]) -> Vec<DefId> {
 
     let mut out = Vec::new();
     for &base in find_crates(tcx, root).iter().chain(find_primitive_impls(tcx, root)) {
-        lookup_with_base(tcx, base, ns, rest, &mut out);
+        lookup_with_base(tcx, base, ns, rest, search, |item| out.push(select(item)));
     }
     out
 }
@@ -244,25 +331,50 @@ fn find_primitive_impls(tcx: TyCtxt<'_>, name: Symbol) -> &[DefId] {
 }
 
 /// Resolves a def path like `vec::Vec` with the base `std`.
-fn lookup_with_base(tcx: TyCtxt<'_>, mut base: DefId, ns: PathNS, mut path: &[Symbol], out: &mut Vec<DefId>) {
+fn lookup_with_base(
+    tcx: TyCtxt<'_>,
+    base: DefId,
+    ns: PathNS,
+    mut path: &[Symbol],
+    search: Search,
+    mut emit: impl FnMut(ConfiguredItem),
+) {
+    let mut base = ConfiguredItem {
+        id: base,
+        private: false,
+    };
+    let child_by_name = |base: ConfiguredItem, ns, name, is_last| match item_child_by_name(tcx, base, ns, name) {
+        None if search == Search::Declarations && !base.private => {
+            omitted_binding_by_name(tcx, base.id, ns, name, is_last)
+        },
+        child => child.map(|id| ConfiguredItem { id, ..base }),
+    };
+
     loop {
         match *path {
             [segment] => {
-                out.extend(item_child_by_name(tcx, base, ns, segment));
+                if let Some(item) = child_by_name(base, ns, segment, true) {
+                    emit(item);
+                }
 
                 // When the current def_id is e.g. `struct S`, check the impl items in
                 // `impl S { ... }`
-                let inherent_impl_children = tcx
-                    .inherent_impls(base)
-                    .iter()
-                    .filter_map(|&impl_def_id| item_child_by_name(tcx, impl_def_id, ns, segment));
-                out.extend(inherent_impl_children);
+                let impls = if base.private {
+                    (tcx.query_system.extern_providers.inherent_impls)(tcx, base.id)
+                } else {
+                    tcx.inherent_impls(base.id)
+                };
+                for &id in impls {
+                    if let Some(item) = item_child_by_name(tcx, ConfiguredItem { id, ..base }, ns, segment) {
+                        emit(ConfiguredItem { id: item, ..base });
+                    }
+                }
 
                 return;
             },
             [segment, ref rest @ ..] => {
                 path = rest;
-                let Some(child) = item_child_by_name(tcx, base, PathNS::Type, segment) else {
+                let Some(child) = child_by_name(base, PathNS::Type, segment, false) else {
                     return;
                 };
                 base = child;
@@ -272,11 +384,68 @@ fn lookup_with_base(tcx: TyCtxt<'_>, mut base: DefId, ns: PathNS, mut path: &[Sy
     }
 }
 
-fn item_child_by_name(tcx: TyCtxt<'_>, def_id: DefId, ns: PathNS, name: Symbol) -> Option<DefId> {
-    if let Some(local_id) = def_id.as_local() {
+/// Find a declaration or import omitted from an external crate's public hash.
+fn omitted_binding_by_name(
+    tcx: TyCtxt<'_>,
+    base: DefId,
+    ns: PathNS,
+    name: Symbol,
+    is_last: bool,
+) -> Option<ConfiguredItem> {
+    // Upstream rustc puts these bindings in `module_children`. On Ohm, CStore's
+    // inherent method takes precedence and reads the omitted bindings on demand.
+    #[allow(dead_code, reason = "Only used when building with upstream rustc")]
+    trait UnpartitionedMetadata {
+        /// Upstream tracks changes to the entire dependency.
+        fn has_public_api_hash(&self, _: CrateNum) -> bool {
+            false
+        }
+
+        fn private_module_children_untracked(&self, _: TyCtxt<'_>, _: DefId) -> std::iter::Empty<ModChild> {
+            std::iter::empty()
+        }
+    }
+
+    impl UnpartitionedMetadata for CStore {}
+
+    if base.is_local() || tcx.def_kind(base) != DefKind::Mod {
+        return None;
+    }
+
+    let store = CStore::from_tcx(tcx);
+    let child = store
+        .private_module_children_untracked(tcx, base)
+        .find(|child| child.ident.name == name && ns.matches(child.res.ns()));
+    let module = child
+        .as_ref()
+        .is_some_and(|child| matches!(child.res, Res::Def(DefKind::Mod, _)) && child.reexport_chain.is_empty());
+
+    // A module used as a prefix lets the next lookup track the child. At the end of the
+    // path, even a module or a missing name could become a private import of a banned item
+    // without changing the public hash.
+    if (is_last || !module) && store.has_public_api_hash(base.krate) {
+        let source = tcx.used_crate_source(base.krate);
+        if let Some(path) = source.rmeta.as_ref().or(source.rlib.as_ref()).or(source.dylib.as_ref())
+            && let Some(path) = path.to_str()
+        {
+            tcx.sess.file_depinfo.borrow_mut().insert(Symbol::intern(path));
+        }
+    }
+
+    let child = child?;
+    let id = child.res.opt_def_id()?;
+    // A private import may itself name a private definition in the same crate.
+    Some(ConfiguredItem {
+        id,
+        private: id.krate == base.krate && !matches!(child.res, Res::Def(DefKind::Mod, _)),
+    })
+}
+
+fn item_child_by_name(tcx: TyCtxt<'_>, item: ConfiguredItem, ns: PathNS, name: Symbol) -> Option<DefId> {
+    if let Some(local_id) = item.id.as_local() {
         local_item_child_by_name(tcx, local_id, ns, name)
     } else {
-        non_local_item_child_by_name(tcx, def_id, ns, name)
+        non_local_item_child_by_name(tcx, item, ns, name)
     }
 }
 
@@ -361,25 +530,34 @@ fn local_item_child_by_name(tcx: TyCtxt<'_>, local_id: LocalDefId, ns: PathNS, n
     }
 }
 
-fn non_local_item_child_by_name(tcx: TyCtxt<'_>, def_id: DefId, ns: PathNS, name: Symbol) -> Option<DefId> {
-    match tcx.def_kind(def_id) {
-        DefKind::Mod | DefKind::Enum | DefKind::Trait => tcx.module_children(def_id).iter().find_map(|child| {
-            if child.ident.name == name && ns.matches(child.res.ns()) {
-                child.res.opt_def_id()
+fn non_local_item_child_by_name(tcx: TyCtxt<'_>, item: ConfiguredItem, ns: PathNS, name: Symbol) -> Option<DefId> {
+    let providers = &tcx.query_system.extern_providers;
+    match item.kind(tcx) {
+        DefKind::Mod | DefKind::Enum | DefKind::Trait => {
+            let children = if item.private {
+                (providers.module_children)(tcx, item.id)
             } else {
-                None
-            }
-        }),
-        DefKind::Impl { .. } => tcx
-            .associated_item_def_ids(def_id)
-            .iter()
-            .copied()
-            .find(|&assoc_def_id| tcx.item_name(assoc_def_id) == name && ns.matches(tcx.def_kind(assoc_def_id).ns())),
-        DefKind::Struct => tcx
-            .associated_item_def_ids(def_id)
-            .iter()
-            .copied()
-            .find(|&assoc_def_id| tcx.item_name(assoc_def_id) == name),
+                tcx.module_children(item.id)
+            };
+            children.iter().find_map(|child| {
+                if child.ident.name == name && ns.matches(child.res.ns()) {
+                    child.res.opt_def_id()
+                } else {
+                    None
+                }
+            })
+        },
+        kind @ (DefKind::Impl { .. } | DefKind::Struct) => {
+            let ids = if item.private {
+                (providers.associated_item_def_ids)(tcx, item.id)
+            } else {
+                tcx.associated_item_def_ids(item.id)
+            };
+            ids.iter().copied().find(|&id| {
+                tcx.item_name(id) == name
+                    && (kind == DefKind::Struct || ns.matches(ConfiguredItem { id, ..item }.kind(tcx).ns()))
+            })
+        },
         _ => None,
     }
 }
