@@ -7,6 +7,11 @@
 
 // FIXME: switch to something more ergonomic here, once available.
 // (Currently there is no way to opt into sysroot crates without `extern crate`.)
+#[cfg(any(
+    ohm_incremental_driver_hash,
+    all(test, any(target_os = "linux", target_os = "macos"))
+))]
+extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_interface;
 extern crate rustc_session;
@@ -27,6 +32,12 @@ use std::fs::read_to_string;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
+
+#[cfg(any(
+    ohm_incremental_driver_hash,
+    all(test, any(target_os = "linux", target_os = "macos"))
+))]
+mod incremental;
 
 /// If a command-line option matches `find_arg`, then apply the predicate `pred` on its value. If
 /// true, then return it. The parameter is assumed to be either `--arg=value` or `--arg value`.
@@ -102,10 +113,9 @@ fn track_files(sess: &Session) {
 
     // `clippy.toml` will be automatically tracked as it's loaded with `sess.source_map().load_file()`
 
-    // During development track the `clippy-driver` executable so that cargo will re-run clippy whenever
-    // it is rebuilt
-    if cfg!(debug_assertions)
-        && let Ok(current_exe) = env::current_exe()
+    // A changed driver must rerun Clippy even when source and the reported version are unchanged.
+    // This is required for incremental lint queries in release builds as well as development.
+    if let Ok(current_exe) = env::current_exe()
         && let Some(current_exe) = current_exe.to_str()
     {
         file_depinfo.insert(Symbol::intern(current_exe));
@@ -133,16 +143,36 @@ impl rustc_driver::Callbacks for RustcCallbacks {
 
 struct ClippyCallbacks {
     clippy_args_var: Option<String>,
+    ordered_lints: bool,
 }
 
 impl rustc_driver::Callbacks for ClippyCallbacks {
     #[expect(rustc::bad_opt_access, reason = "necessary in clippy driver to set `mir_opt_level`")]
     fn config(&mut self, config: &mut interface::Config) {
+        #[cfg(ohm_source_file_hash)]
+        clippy_utils::source::SOURCE_FILE_INPUT.get_or_init(|| {
+            |tcx, id| {
+                let _ = tcx.source_file_hash(id);
+            }
+        });
         let previous = config.register_lints.take();
         let clippy_args_var = self.clippy_args_var.take();
+        #[cfg(ohm_incremental_driver_hash)]
+        let conf_snapshot = clippy_config::snapshot_conf_file();
+        #[cfg(ohm_incremental_driver_hash)]
+        let incremental_lints = incremental::configure(config, &conf_snapshot, clippy_args_var.as_deref());
+        #[cfg(not(ohm_incremental_driver_hash))]
+        let incremental_lints = false;
         config.track_state = Some(Box::new(move |sess| {
             track_clippy_args(sess, clippy_args_var.as_deref());
             track_files(sess);
+
+            sess.env_depinfo.borrow_mut().insert((
+                sym::CLIPPY_DISABLE_DOCS_LINKS,
+                env::var("CLIPPY_DISABLE_DOCS_LINKS")
+                    .ok()
+                    .map(|value| Symbol::intern(&value)),
+            ));
 
             // Trigger a rebuild if CLIPPY_CONF_DIR changes. The value must be a valid string so
             // changes between dirs that are invalid UTF-8 will not trigger rebuilds
@@ -151,6 +181,9 @@ impl rustc_driver::Callbacks for ClippyCallbacks {
                 env::var("CLIPPY_CONF_DIR").ok().map(|dir| Symbol::intern(&dir)),
             ));
         }));
+        // Retain the verified configuration and driver inputs even when all late passes
+        // need to run together to preserve the order of overlapping suggestions.
+        let module_lints = incremental_lints && !self.ordered_lints;
         config.register_lints = Some(Box::new(move |sess, lint_store| {
             // technically we're ~guaranteed that this is none but might as well call anything that
             // is there already. Certainly it can't hurt.
@@ -162,8 +195,15 @@ impl rustc_driver::Callbacks for ClippyCallbacks {
             list_builder.insert(clippy_lints::declared_lints::LINTS);
             list_builder.register(lint_store);
 
+            #[cfg(ohm_incremental_driver_hash)]
+            let conf = if incremental_lints {
+                clippy_config::Conf::load_snapshot(sess, &conf_snapshot)
+            } else {
+                clippy_config::Conf::load(sess)
+            };
+            #[cfg(not(ohm_incremental_driver_hash))]
             let conf = clippy_config::Conf::load(sess);
-            clippy_lints::register_lint_passes(lint_store, conf);
+            clippy_lints::register_lint_passes(lint_store, conf, module_lints);
 
             #[cfg(feature = "internal")]
             clippy_lints_internal::register_lints(lint_store);
@@ -273,6 +313,7 @@ fn main() -> ExitCode {
         pass_sysroot_env_if_given(&mut args, sys_root_env);
 
         let mut no_deps = false;
+        let mut ordered_lints = false;
         let clippy_args_var = env::var("CLIPPY_ARGS").ok();
         let clippy_args = clippy_args_var
             .as_deref()
@@ -280,6 +321,10 @@ fn main() -> ExitCode {
             .split("__CLIPPY_HACKERY__")
             .filter_map(|s| match s {
                 "" => None,
+                "--ohm-ordered-lints" => {
+                    ordered_lints = true;
+                    None
+                },
                 "--no-deps" => {
                     no_deps = true;
                     None
@@ -304,7 +349,13 @@ fn main() -> ExitCode {
         let clippy_enabled = !cap_lints_allow && relevant_package && !info_query;
         if clippy_enabled {
             args.extend(clippy_args);
-            rustc_driver::run_compiler(&args, &mut ClippyCallbacks { clippy_args_var });
+            rustc_driver::run_compiler(
+                &args,
+                &mut ClippyCallbacks {
+                    clippy_args_var,
+                    ordered_lints,
+                },
+            );
         } else {
             rustc_driver::run_compiler(&args, &mut RustcCallbacks { clippy_args_var });
         }
