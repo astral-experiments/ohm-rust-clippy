@@ -346,7 +346,7 @@ fn main() -> ExitCode {
             if let Some(sys_root) = sys_root_env
                 && !has_sysroot_arg(args)
             {
-                args.extend(["--sysroot".to_string(), sys_root]);
+                args.splice(1..1, ["--sysroot".to_string(), sys_root]);
             }
         };
 
@@ -394,7 +394,6 @@ fn main() -> ExitCode {
         let mut clippy_args = decode_clippy_args(clippy_args_var.as_deref().unwrap_or_default());
         let ordered_lints = take_flag(&mut clippy_args, "--ohm-ordered-lints");
         let no_deps = take_flag(&mut clippy_args, "--no-deps");
-        clippy_args.extend(["--cfg".into(), "clippy".into()]);
 
         // If no Clippy lints will be run we do not need to run Clippy
         let cap_lints_allow = arg_value(&orig_args, "--cap-lints", |val| val == "allow")
@@ -419,6 +418,7 @@ fn main() -> ExitCode {
                     .and_then(|root| argfile::fingerprint(&root, &argfiles))
                     .unwrap_or_else(|| "volatile".into())
             });
+            args.splice(1..1, ["--cfg".into(), "clippy".into()]);
             args.extend(clippy_args);
             let mut replay_handles = Vec::new();
             if let Some(dir) = env::var_os(argfile::FIX_DIR)
