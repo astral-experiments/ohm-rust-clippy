@@ -17,6 +17,8 @@ extern crate rustc_interface;
 extern crate rustc_session;
 extern crate rustc_span;
 
+mod argfile;
+
 // Override the C allocator in the same way that the `rustc` binary would do.
 rustc_driver::override_c_allocator_in_binary!();
 
@@ -148,6 +150,7 @@ impl rustc_driver::Callbacks for RustcCallbacks {
 
 struct ClippyCallbacks {
     clippy_args_var: Option<String>,
+    argfile_fingerprint: Option<String>,
     ordered_lints: bool,
 }
 
@@ -160,6 +163,7 @@ impl rustc_driver::Callbacks for ClippyCallbacks {
                 let _ = tcx.source_file_hash(id);
             }
         });
+        let argfile_fingerprint = self.argfile_fingerprint.take();
         let previous = config.register_lints.take();
         let clippy_args_var = self.clippy_args_var.take();
         #[cfg(ohm_incremental_driver_hash)]
@@ -172,6 +176,11 @@ impl rustc_driver::Callbacks for ClippyCallbacks {
         let incremental_lints = false;
         config.track_state = Some(Box::new(move |sess| {
             track_clippy_args(sess, clippy_args_var.as_deref());
+            if let Some(fingerprint) = &argfile_fingerprint {
+                sess.env_depinfo
+                    .borrow_mut()
+                    .insert((Symbol::intern(argfile::ENV), Some(Symbol::intern(fingerprint))));
+            }
             track_files(
                 sess,
                 #[cfg(ohm_driver_read_checksum)]
@@ -359,11 +368,21 @@ fn main() -> ExitCode {
 
         let clippy_enabled = !cap_lints_allow && relevant_package && !info_query;
         if clippy_enabled {
+            let argfiles: Vec<_> = clippy_args.iter().filter_map(|arg| arg.strip_prefix('@')).collect();
+            // A dependency may create or replace a response file after the frontend starts.
+            // Record the compiler's inputs. A stream can only be consumed by rustc itself.
+            let argfile_fingerprint = (!argfiles.is_empty()).then(|| {
+                env::current_dir()
+                    .ok()
+                    .and_then(|root| argfile::fingerprint(&root, &argfiles))
+                    .unwrap_or_else(|| "volatile".into())
+            });
             args.extend(clippy_args);
             rustc_driver::run_compiler(
                 &args,
                 &mut ClippyCallbacks {
                     clippy_args_var,
+                    argfile_fingerprint,
                     ordered_lints,
                 },
             );
