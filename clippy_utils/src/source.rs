@@ -2,7 +2,7 @@
 
 #![expect(clippy::module_name_repetitions)]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustc_ast::{LitKind, StrStyle};
 use rustc_errors::Applicability;
@@ -14,11 +14,80 @@ use rustc_session::Session;
 use rustc_span::source_map::{SourceMap, original_sp};
 use rustc_span::{
     BytePos, DUMMY_SP, DesugaringKind, Pos as _, RelativeBytePos, SourceFile, SourceFileAndLine, Span, SpanData,
-    SyntaxContext, hygiene,
+    StableSourceFileId, SyntaxContext, hygiene,
 };
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
 use std::ops::{Deref, Index, Range};
+
+/// The driver installs this only when rustc supports tracked source-file inputs.
+pub static SOURCE_FILE_INPUT: OnceLock<for<'tcx> fn(TyCtxt<'tcx>, StableSourceFileId)> = OnceLock::new();
+
+thread_local! {
+    static RECORD_SNIPPETS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Track raw source reads by the lint and its suggestion and expression-comparison helpers.
+pub fn with_tracked_source<T>(cx: &LateContext<'_>, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECORD_SNIPPETS.set(self.0);
+        }
+    }
+    if !cx.only_module {
+        return f();
+    }
+    let _restore = Restore(RECORD_SNIPPETS.replace(true));
+    f()
+}
+
+fn track_observed_file(file: &SourceFile) {
+    rustc_middle::ty::tls::with(|tcx| {
+        if file.is_imported() || file.src.is_none() {
+            // External source availability can change without a new local HIR.
+            tcx.dep_graph
+                .read_index(rustc_middle::dep_graph::DepNodeIndex::FOREVER_RED_NODE);
+        } else {
+            SOURCE_FILE_INPUT.get().unwrap()(tcx, file.stable_id);
+        }
+    });
+}
+
+/// Record a raw source-map read inside a tracked module lint, even if it yields no snippet.
+pub(crate) fn record_source_read(file: &SourceFile) {
+    if RECORD_SNIPPETS.get() {
+        track_observed_file(file);
+    }
+}
+
+/// Record the source files used by a source-sensitive lint, including failed snippet reads.
+///
+/// Only audited module passes use this hook. Whole-crate passes need no dependency.
+pub fn track_span_source(cx: &LateContext<'_>, span: Span) {
+    if cx.only_module {
+        let sm = cx.tcx.sess.source_map();
+        let start = sm.lookup_source_file(span.lo());
+        let end = sm.lookup_source_file(span.hi());
+        track_observed_file(&start);
+        if start.stable_id != end.stable_id {
+            track_observed_file(&end);
+        }
+    }
+}
+
+/// Read source text while recording its file contents as an incremental input.
+pub fn tracked_text(cx: &LateContext<'_>, span: Span) -> Option<SourceText> {
+    track_span_source(cx, span);
+    span.get_text(cx)
+}
+
+/// Extract a snippet while recording its file contents as an incremental input.
+pub fn tracked_snippet<'a>(cx: &LateContext<'_>, span: Span, default: &'a str) -> Cow<'a, str> {
+    track_span_source(cx, span);
+    snippet(cx, span, default)
+}
 
 pub trait HasSourceMap<'sm>: Copy {
     #[must_use]
@@ -234,6 +303,12 @@ impl fmt::Debug for SourceText {
 fn get_source_range(sm: &SourceMap, sp: Range<BytePos>) -> Option<SourceFileRange> {
     let start = sm.lookup_byte_offset(sp.start);
     let end = sm.lookup_byte_offset(sp.end);
+    if RECORD_SNIPPETS.get() {
+        track_observed_file(&start.sf);
+        if start.sf.stable_id != end.sf.stable_id {
+            track_observed_file(&end.sf);
+        }
+    }
     if !Arc::ptr_eq(&start.sf, &end.sf) || start.pos > end.pos {
         return None;
     }
@@ -563,7 +638,7 @@ pub fn snippet_with_applicability<'a, 'sm>(
     default: &'a str,
     applicability: &mut Applicability,
 ) -> Cow<'a, str> {
-    snippet_with_applicability_sm(sm.source_map(), span, default, applicability)
+    snippet_with_applicability_sm(sm.source_map(), span, default, applicability, None)
 }
 
 fn snippet_with_applicability_sm<'a>(
@@ -571,7 +646,11 @@ fn snippet_with_applicability_sm<'a>(
     span: Span,
     default: &'a str,
     applicability: &mut Applicability,
+    cx: Option<&LateContext<'_>>,
 ) -> Cow<'a, str> {
+    if let Some(cx) = cx {
+        track_span_source(cx, span);
+    }
     if *applicability != Applicability::Unspecified && span.from_expansion() {
         *applicability = Applicability::MaybeIncorrect;
     }
@@ -587,7 +666,15 @@ fn snippet_with_applicability_sm<'a>(
 
 /// Converts a span to a code snippet. Returns `None` if not available.
 pub fn snippet_opt<'sm>(sm: impl HasSourceMap<'sm>, span: Span) -> Option<String> {
-    sm.source_map().span_to_snippet(span).ok()
+    let sm = sm.source_map();
+    if RECORD_SNIPPETS.get() {
+        let start = sm.lookup_source_file(span.lo());
+        track_observed_file(&start);
+        if span.hi() > start.end_position() {
+            track_observed_file(&sm.lookup_source_file(span.hi()));
+        }
+    }
+    sm.span_to_snippet(span).ok()
 }
 
 /// Converts a span (from a block) to a code snippet if available, otherwise use default.
@@ -680,7 +767,18 @@ pub fn snippet_with_context<'a, 'sm>(
     default: &'a str,
     applicability: &mut Applicability,
 ) -> (Cow<'a, str>, bool) {
-    snippet_with_context_sm(sm.source_map(), span, outer, default, applicability)
+    snippet_with_context_sm(sm.source_map(), span, outer, default, applicability, None)
+}
+
+/// Like [`snippet_with_context`], but records the file read after walking macro contexts.
+pub fn tracked_snippet_with_context<'a>(
+    cx: &LateContext<'_>,
+    span: Span,
+    outer: SyntaxContext,
+    default: &'a str,
+    applicability: &mut Applicability,
+) -> (Cow<'a, str>, bool) {
+    snippet_with_context_sm(cx.tcx.sess.source_map(), span, outer, default, applicability, Some(cx))
 }
 
 fn snippet_with_context_sm<'a>(
@@ -689,10 +787,14 @@ fn snippet_with_context_sm<'a>(
     outer: SyntaxContext,
     default: &'a str,
     applicability: &mut Applicability,
+    cx: Option<&LateContext<'_>>,
 ) -> (Cow<'a, str>, bool) {
     // If it is just range desugaring, use the desugaring span since it may include parenthesis.
     if span.desugaring_kind() == Some(DesugaringKind::RangeExpr) && span.parent_callsite().unwrap().ctxt() == outer {
-        return (snippet_with_applicability_sm(sm, span, default, applicability), false);
+        return (
+            snippet_with_applicability_sm(sm, span, default, applicability, cx),
+            false,
+        );
     }
 
     let (span, is_macro_call) = walk_span_to_context(span, outer).map_or_else(
@@ -708,7 +810,7 @@ fn snippet_with_context_sm<'a>(
     );
 
     (
-        snippet_with_applicability_sm(sm, span, default, applicability),
+        snippet_with_applicability_sm(sm, span, default, applicability, cx),
         is_macro_call,
     )
 }
@@ -749,6 +851,7 @@ pub fn walk_span_to_context(span: Span, outer: SyntaxContext) -> Option<Span> {
 pub fn trim_span(sm: &SourceMap, span: Span) -> Span {
     let data = span.data();
     let sf: &_ = &sm.lookup_source_file(data.lo);
+    record_source_read(sf);
     let Some(src) = sf.src.as_deref() else {
         return span;
     };

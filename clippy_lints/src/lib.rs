@@ -40,6 +40,7 @@ extern crate rustc_lint;
 extern crate rustc_middle;
 extern crate rustc_parse_format;
 extern crate rustc_resolve;
+extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_structures;
 extern crate rustc_target;
@@ -423,6 +424,8 @@ use rustc_lint::is_lint_pass_required;
 use rustc_middle::ty::TyCtxt;
 use utils::attr_collector::AttrStorage;
 
+pub mod incremental_lints;
+
 pub fn explain(name: &str) -> i32 {
     let target = format!("clippy::{}", name.to_ascii_uppercase());
     if let Some(info) = declared_lints::LINTS.iter().find(|info| info.lint.name == target) {
@@ -447,7 +450,7 @@ pub fn explain(name: &str) -> i32 {
 /// Register all lints and lint groups with the rustc lint store
 ///
 /// Used in `./src/driver.rs`.
-pub fn register_lint_passes(store: &mut rustc_lint::LintStore, conf: &'static Conf) {
+pub fn register_lint_passes(store: &mut rustc_lint::LintStore, conf: &'static Conf, incremental: bool) {
     for (old_name, new_name) in deprecated_lints::RENAMED {
         store.register_renamed(old_name, new_name);
     }
@@ -474,9 +477,15 @@ pub fn register_lint_passes(store: &mut rustc_lint::LintStore, conf: &'static Co
         }));
     }
 
+    if incremental {
+        incremental_lints::register(store, conf);
+    }
+
     store.register_late_lint_pass(Box::new(move |tcx: TyCtxt<'_>| {
         let skippable_lints = tcx.skippable_lints(());
-        let is_active = |lints: &rustc_lint::LintVec| is_lint_pass_required(skippable_lints, lints);
+        let is_active = |lints: &rustc_lint::LintVec| {
+            is_lint_pass_required(skippable_lints, lints) && !(incremental && incremental_lints::contains_pass(lints))
+        };
         Box::new(CombinedLateLintPass::new(
             tcx,
             conf,
@@ -501,7 +510,7 @@ rustc_lint::early_lint_methods!(
         RedundantFieldNames: redundant_field_names::RedundantFieldNames = redundant_field_names::RedundantFieldNames::new(conf),
         UnnestedOrPatterns: unnested_or_patterns::UnnestedOrPatterns = unnested_or_patterns::UnnestedOrPatterns::new(conf),
         EarlyFunctions: functions::EarlyFunctions = functions::EarlyFunctions,
-        Documentation: doc::Documentation = doc::Documentation::new(conf),
+        Documentation: doc::EarlyDocumentation = doc::EarlyDocumentation,
         SuspiciousOperationGroupings: suspicious_operation_groupings::SuspiciousOperationGroupings = <suspicious_operation_groupings::SuspiciousOperationGroupings>::default(),
         DoubleParens: double_parens::DoubleParens = double_parens::DoubleParens,
         UnsafeNameRemoval: unsafe_removed_from_name::UnsafeNameRemoval = unsafe_removed_from_name::UnsafeNameRemoval,
@@ -586,7 +595,9 @@ rustc_lint::late_lint_methods!(
         DefaultNumericFallback: default_numeric_fallback::DefaultNumericFallback = default_numeric_fallback::DefaultNumericFallback,
         NonOctalUnixPermissions: non_octal_unix_permissions::NonOctalUnixPermissions = non_octal_unix_permissions::NonOctalUnixPermissions,
         ApproxConstant: approx_const::ApproxConstant = approx_const::ApproxConstant::new(conf),
+        // Keep match_like_matches_macro ahead of overlapping if-let fixes in the whole-crate pass.
         Matches: matches::Matches = matches::Matches::new(conf),
+        RedundantMatches: matches::RedundantMatches = matches::RedundantMatches,
         ManualNonExhaustive: manual_non_exhaustive::ManualNonExhaustive = manual_non_exhaustive::ManualNonExhaustive::new(conf),
         ManualStrip: manual_strip::ManualStrip = manual_strip::ManualStrip::new(conf),
         CheckedConversions: checked_conversions::CheckedConversions = checked_conversions::CheckedConversions::new(conf),
@@ -604,6 +615,7 @@ rustc_lint::late_lint_methods!(
         InconsistentStructConstructor: inconsistent_struct_constructor::InconsistentStructConstructor = inconsistent_struct_constructor::InconsistentStructConstructor::new( conf, ),
         Methods: methods::Methods = methods::Methods::new(conf, format_args.clone()),
         UnitTypes: unit_types::UnitTypes = unit_types::UnitTypes::new(format_args.clone()),
+        UnitExpressions: unit_types::UnitExpressions = unit_types::UnitExpressions,
         Loops: loops::Loops = loops::Loops::new(conf),
         MainRecursion: main_recursion::MainRecursion = <main_recursion::MainRecursion>::default(),
         Lifetimes: lifetimes::Lifetimes = lifetimes::Lifetimes::new(conf),
@@ -757,6 +769,7 @@ rustc_lint::late_lint_methods!(
         ManualRetain: manual_retain::ManualRetain = manual_retain::ManualRetain::new(conf),
         ManualRotate: manual_rotate::ManualRotate = manual_rotate::ManualRotate,
         Operators: operators::Operators = operators::Operators::new(conf),
+        CmpOwned: operators::cmp_owned::CmpOwned = operators::cmp_owned::CmpOwned,
         StdReexports: std_instead_of_core::StdReexports = std_instead_of_core::StdReexports::new(conf),
         UncheckedTimeSubtraction: time_subtraction::UncheckedTimeSubtraction = time_subtraction::UncheckedTimeSubtraction::new(conf),
         PartialeqToNone: partialeq_to_none::PartialeqToNone = partialeq_to_none::PartialeqToNone,
