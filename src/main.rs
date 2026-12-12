@@ -27,19 +27,21 @@ fn show_version() {
 }
 
 pub fn main() {
-    // Check for version and help flags even when invoked as 'cargo-clippy'
-    if env::args().any(|a| a == "--help" || a == "-h") {
+    // Everything after `--` is passed to the compiler, including option values.
+    let options = || env::args().skip(1).take_while(|arg| arg != "--");
+    if options().any(|arg| arg == "--help" || arg == "-h") {
         show_help();
         return;
     }
 
-    if env::args().any(|a| a == "--version" || a == "-V") {
+    if options().any(|arg| arg == "--version" || arg == "-V") {
         show_version();
         return;
     }
 
-    if let Some(pos) = env::args().position(|a| a == "--explain") {
-        if let Some(mut lint) = env::args().nth(pos + 1) {
+    let mut options = options();
+    if options.any(|arg| arg == "--explain") {
+        if let Some(mut lint) = options.next() {
             lint.make_ascii_lowercase();
             process::exit(clippy_lints::explain(
                 &lint.strip_prefix("clippy::").unwrap_or(&lint).replace('-', "_"),

@@ -5,6 +5,33 @@ use test_utils::{CARGO_CLIPPY_PATH, IS_RUSTC_TEST_SUITE};
 mod test_utils;
 
 #[test]
+fn clippy_forwards_flag_like_search_paths() {
+    if IS_RUSTC_TEST_SUITE {
+        return;
+    }
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"search_path\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/lib.rs"), "const BAD: u8 = false;").unwrap();
+    for path in ["--help", "--version", "--explain"] {
+        std::fs::create_dir(root.join(path)).unwrap();
+        let output = Command::new(&*CARGO_CLIPPY_PATH)
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .args(["clippy", "--offline", "--lib", "--", "-L", path])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && stderr.contains("E0308"), "{path}: {stderr}");
+    }
+}
+
+#[test]
 fn clippy_rechecks_changed_argument_files() {
     if IS_RUSTC_TEST_SUITE {
         return;
