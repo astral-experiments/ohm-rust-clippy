@@ -27,8 +27,21 @@ fn show_version() {
 }
 
 pub fn main() {
+    let args: Vec<_> = env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string().unwrap_or_else(|arg| {
+                eprintln!(
+                    "error: invalid UTF-8 in command-line argument: {}",
+                    arg.as_encoded_bytes().escape_ascii()
+                );
+                process::exit(1);
+            })
+        })
+        .collect();
+
     // Everything after `--` is passed to the compiler, including option values.
-    let options = || env::args().skip(1).take_while(|arg| arg != "--");
+    let options = || args.iter().map(String::as_str).take_while(|arg| *arg != "--");
     if options().any(|arg| arg == "--help" || arg == "-h") {
         show_help();
         return;
@@ -41,8 +54,8 @@ pub fn main() {
 
     let mut options = options();
     if options.any(|arg| arg == "--explain") {
-        if let Some(mut lint) = options.next() {
-            lint.make_ascii_lowercase();
+        if let Some(lint) = options.next() {
+            let lint = lint.to_ascii_lowercase();
             process::exit(clippy_lints::explain(
                 &lint.strip_prefix("clippy::").unwrap_or(&lint).replace('-', "_"),
             ));
@@ -51,7 +64,7 @@ pub fn main() {
         return;
     }
 
-    if let Err(code) = process(env::args().skip(2)) {
+    if let Err(code) = process(args.into_iter().skip(1)) {
         process::exit(code);
     }
 }
