@@ -214,6 +214,8 @@ impl<'a> Sugg<'a> {
                 (snip, false) => Sugg::MaybeParen(snip),
                 (snip, true) => Sugg::NonParen(snip),
             },
+            #[cfg(ohm_string_table)]
+            ast::ExprKind::StringTable { .. } => Sugg::NonParen(snippet(expr.span)),
             ast::ExprKind::Gen(..)
             | ast::ExprKind::Block(..)
             | ast::ExprKind::Break(..)
