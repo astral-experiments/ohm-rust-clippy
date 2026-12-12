@@ -139,15 +139,24 @@ impl ClippyCmd {
     }
 
     fn into_std_cmd(mut self) -> Command {
+        const SEPARATOR: &str = "__CLIPPY_HACKERY__";
         if cfg!(ohm_incremental_driver_hash) && self.needs_ordered_lints() {
             // CLIPPY_ARGS is tracked in both Cargo's dep-info and rustc's incremental key.
             self.clippy_args.push("--ohm-ordered-lints".into());
         }
         let mut cmd = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-        let clippy_args: String = self
+        // Use the existing format whenever it can represent every argument.
+        let clippy_args = if self
             .clippy_args
             .iter()
-            .fold(String::new(), |s, arg| s + arg + "__CLIPPY_HACKERY__");
+            .any(|arg| arg.is_empty() || arg.contains(SEPARATOR))
+        {
+            serde_json::to_string(&self.clippy_args).expect("serializing string arguments cannot fail")
+        } else {
+            self.clippy_args
+                .iter()
+                .fold(String::new(), |s, arg| s + arg + SEPARATOR)
+        };
 
         let argfiles: Vec<_> = self
             .clippy_args

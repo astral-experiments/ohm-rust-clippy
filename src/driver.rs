@@ -96,6 +96,26 @@ fn test_has_arg() {
     );
 }
 
+/// Decode arguments sent by cargo-clippy, including the original separator-delimited format.
+fn decode_clippy_args(encoded: &str) -> Vec<String> {
+    if encoded.starts_with('[')
+        && let Ok(args) = serde_json::from_str(encoded)
+    {
+        return args;
+    }
+    encoded
+        .split("__CLIPPY_HACKERY__")
+        .filter(|arg| !arg.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
+    let len = args.len();
+    args.retain(|arg| arg != flag);
+    args.len() != len
+}
+
 fn track_clippy_args(sess: &Session, args_env_var: Option<&str>) {
     sess.env_depinfo
         .borrow_mut()
@@ -332,27 +352,11 @@ fn main() -> ExitCode {
         let mut args: Vec<String> = orig_args.clone();
         pass_sysroot_env_if_given(&mut args, sys_root_env);
 
-        let mut no_deps = false;
-        let mut ordered_lints = false;
         let clippy_args_var = env::var("CLIPPY_ARGS").ok();
-        let clippy_args = clippy_args_var
-            .as_deref()
-            .unwrap_or_default()
-            .split("__CLIPPY_HACKERY__")
-            .filter_map(|s| match s {
-                "" => None,
-                "--ohm-ordered-lints" => {
-                    ordered_lints = true;
-                    None
-                },
-                "--no-deps" => {
-                    no_deps = true;
-                    None
-                },
-                _ => Some(s.to_string()),
-            })
-            .chain(vec!["--cfg".into(), "clippy".into()])
-            .collect::<Vec<String>>();
+        let mut clippy_args = decode_clippy_args(clippy_args_var.as_deref().unwrap_or_default());
+        let ordered_lints = take_flag(&mut clippy_args, "--ohm-ordered-lints");
+        let no_deps = take_flag(&mut clippy_args, "--no-deps");
+        clippy_args.extend(["--cfg".into(), "clippy".into()]);
 
         // If no Clippy lints will be run we do not need to run Clippy
         let cap_lints_allow = arg_value(&orig_args, "--cap-lints", |val| val == "allow")
